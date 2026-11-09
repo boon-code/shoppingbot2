@@ -11,14 +11,18 @@ use std::{
 use anyhow::{Context, Result};
 use clap::Parser;
 use db::{CategoryBundle, Store};
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 use teloxide::{
     dispatching::UpdateFilterExt,
     prelude::*,
     types::{CallbackQuery, ChatId, InlineKeyboardMarkup, Message, MessageId, Update},
     utils::command::BotCommands,
 };
-use tokio::{fs, sync::Mutex, time::sleep};
+use tokio::{
+    fs,
+    sync::{Mutex, oneshot},
+    time::sleep,
+};
 
 mod advanced;
 mod category;
@@ -40,6 +44,8 @@ const REVIVE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CATEGORY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const LAYOUT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const ADVANCED_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const MAX_COMMAND_REGISTRATION_ATTEMPTS: u32 = 100;
+const COMMAND_REGISTRATION_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 type SharedStore = Arc<Mutex<Store>>;
 type SharedSessions = Arc<Mutex<HashMap<i64, Session>>>;
@@ -546,6 +552,61 @@ fn init_logging(args: &Args) {
     pretty_env_logger::init();
 }
 
+async fn register_commands(bot: Bot, mut shutdown_rx: oneshot::Receiver<()>) {
+    let mut retries = MAX_COMMAND_REGISTRATION_ATTEMPTS;
+    while retries > 0 {
+        let result = tokio::select! {
+            _ = &mut shutdown_rx => {
+                info!("Command registration was interrupted due to a shutdown request.");
+                return;
+            }
+            result = bot.set_my_commands(Command::bot_commands()) => result,
+        };
+        match result {
+            Ok(_) => {
+                info!("Bot commands registered");
+                return;
+            }
+            Err(err) => {
+                let mut retry_delay = COMMAND_REGISTRATION_RETRY_DELAY;
+
+                match err {
+                    teloxide::RequestError::RetryAfter(seconds) => {
+                        let retry_after = seconds.duration();
+                        if retry_after > retry_delay {
+                            retry_delay = retry_after;
+                        }
+                    }
+                    teloxide::RequestError::Network(error) => {
+                        info!(
+                            "Network error: {}, retry in {} seconds",
+                            error,
+                            retry_delay.as_secs()
+                        );
+                    }
+                    _ => {
+                        error!(
+                            "Failed to register bot commands (remaining retries: {retries}): {err}"
+                        );
+                        retries -= 1;
+                    }
+                }
+                if retries > 0_u32 {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => {
+                            info!("command registration stopped for shutdown");
+                            return;
+                        }
+                        _ = sleep(retry_delay) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    warn!("Skip updating bot commands: Failed {MAX_COMMAND_REGISTRATION_ATTEMPTS} times.");
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -564,7 +625,8 @@ async fn main() -> Result<()> {
     let sessions: SharedSessions = Arc::new(Mutex::new(HashMap::new()));
 
     let bot = Bot::new(token);
-    bot.set_my_commands(Command::bot_commands()).await?;
+    let (shutdown_commands_tx, shutdown_commands_rx) = oneshot::channel();
+    let command_registration = tokio::spawn(register_commands(bot.clone(), shutdown_commands_rx));
 
     info!("Bot initialized");
 
@@ -588,6 +650,11 @@ async fn main() -> Result<()> {
         .build()
         .dispatch()
         .await;
+
+    let _ = shutdown_commands_tx.send(());
+    if let Err(err) = command_registration.await {
+        warn!("command registration task failed: {err}");
+    }
 
     store.lock().await.shutdown()?;
 
