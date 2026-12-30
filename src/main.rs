@@ -54,9 +54,16 @@ type SharedSessions = Arc<Mutex<HashMap<i64, Session>>>;
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(git_build_info)]
+pub const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_DETAILS"), ")");
+
+#[cfg(not(git_build_info))]
+pub const LONG_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Parser, Debug)]
 #[command(name = "shoppingbot")]
 #[command(about = "Telegram shopping list bot")]
+#[command(version = env!("CARGO_PKG_VERSION"), long_version = LONG_VERSION)]
 struct Args {
     /// Telegram bot token, or a path to a file containing the token.
     token: String,
