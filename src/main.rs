@@ -20,7 +20,7 @@ use teloxide::{
 };
 use tokio::{
     fs,
-    sync::{Mutex, oneshot},
+    sync::{Mutex, watch},
     time::sleep,
 };
 
@@ -561,16 +561,27 @@ fn init_logging(args: &Args) {
     pretty_env_logger::init();
 }
 
-async fn register_commands(bot: Bot, mut shutdown_rx: oneshot::Receiver<()>) {
+// Returns false if interrupted (ctrl-c), else true.
+async fn sleep_interruptible(delay: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return false;
+                }
+            }
+            _ = sleep(delay) => {
+                debug!("Retry after {} second(s)", delay.as_secs_f32());
+                return true;
+            }
+        }
+    }
+}
+
+async fn register_commands(bot: Bot, mut shutdown_rx: watch::Receiver<bool>) {
     let mut retries = MAX_COMMAND_REGISTRATION_ATTEMPTS;
     while retries > 0 {
-        let result = tokio::select! {
-            _ = &mut shutdown_rx => {
-                info!("Command registration was interrupted due to a shutdown request.");
-                return;
-            }
-            result = bot.set_my_commands(Command::bot_commands()) => result,
-        };
+        let result = bot.set_my_commands(Command::bot_commands()).await;
         match result {
             Ok(_) => {
                 info!("Bot commands registered");
@@ -601,12 +612,10 @@ async fn register_commands(bot: Bot, mut shutdown_rx: oneshot::Receiver<()>) {
                     }
                 }
                 if retries > 0_u32 {
-                    tokio::select! {
-                        _ = &mut shutdown_rx => {
-                            info!("command registration stopped for shutdown");
-                            return;
-                        }
-                        _ = sleep(retry_delay) => {}
+                    let running = sleep_interruptible(retry_delay, &mut shutdown_rx).await;
+                    if !running {
+                        info!("command registration stopped for shutdown");
+                        return;
                     }
                 }
             }
@@ -670,7 +679,7 @@ async fn dispatch(bot: Bot, store: SharedStore, sessions: SharedSessions) -> Res
                     signal = tokio::signal::ctrl_c() => {
                         signal.context("failed to listen for Ctrl-C")?;
                         info!("Ctrl-C received while waiting to retry the dispatcher");
-                        break;
+                        return Ok(());
                     }
                     _ = sleep(retry_delay) => {
                         debug!("Retry after {} second(s)", retry_delay.as_secs_f32());
@@ -702,19 +711,32 @@ async fn main() -> Result<()> {
     let sessions: SharedSessions = Arc::new(Mutex::new(HashMap::new()));
 
     let bot = Bot::new(token);
-    let (shutdown_commands_tx, shutdown_commands_rx) = oneshot::channel();
-    let command_registration = tokio::spawn(register_commands(bot.clone(), shutdown_commands_rx));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let command_registration = tokio::spawn(register_commands(bot.clone(), shutdown_rx));
 
     info!("Bot initialized");
 
-    dispatch(bot, store.clone(), sessions).await?;
+    let result = dispatch(bot, store.clone(), sessions).await;
+    if let Err(e) = result {
+        warn!("dispatch returned an error: {e}");
+    }
 
-    let _ = shutdown_commands_tx.send(());
+    let result = shutdown_tx.send(true);
+    if result.is_err() {
+        if shutdown_tx.is_closed() {
+            debug!("Command registration is already closed");
+        } else {
+            result?;
+        }
+    }
+
     if let Err(err) = command_registration.await {
         warn!("command registration task failed: {err}");
     }
 
     store.lock().await.shutdown()?;
+
+    info!("Cleanly shut down");
 
     Ok(())
 }
