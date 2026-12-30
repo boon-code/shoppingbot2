@@ -46,6 +46,8 @@ const LAYOUT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const ADVANCED_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_COMMAND_REGISTRATION_ATTEMPTS: u32 = 100;
 const COMMAND_REGISTRATION_RETRY_DELAY: Duration = Duration::from_secs(10);
+const DISPATCHER_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+const DISPATCHER_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 
 type SharedStore = Arc<Mutex<Store>>;
 type SharedSessions = Arc<Mutex<HashMap<i64, Session>>>;
@@ -607,6 +609,74 @@ async fn register_commands(bot: Bot, mut shutdown_rx: oneshot::Receiver<()>) {
     warn!("Skip updating bot commands: Failed {MAX_COMMAND_REGISTRATION_ATTEMPTS} times.");
 }
 
+fn dispatcher_retry_delay(failed_attempts: u32) -> Duration {
+    let exponent = failed_attempts.saturating_sub(1).min(u32::BITS - 1);
+    let multiplier = 1u64.checked_shl(exponent).unwrap_or(u64::MAX);
+    let delay = DISPATCHER_RETRY_INITIAL_DELAY
+        .as_secs()
+        .checked_mul(multiplier)
+        .unwrap_or(u64::MAX)
+        .min(DISPATCHER_RETRY_MAX_DELAY.as_secs());
+
+    Duration::from_secs(delay)
+}
+
+async fn dispatch(bot: Bot, store: SharedStore, sessions: SharedSessions) -> Result<()> {
+    let handler = dptree::entry()
+        .branch(
+            Update::filter_message()
+                .branch(teloxide::filter_command::<Command, _>().endpoint(command_handler))
+                .branch(dptree::endpoint(text_handler)),
+        )
+        .branch(Update::filter_callback_query().endpoint(callback_handler));
+
+    let mut dispatcher = Dispatcher::builder(bot.clone(), handler)
+        .dependencies(dptree::deps![store.clone(), sessions])
+        .enable_ctrlc_handler()
+        .default_handler(|update| async move {
+            debug!("Unhandled update: {update:?}");
+        })
+        .error_handler(LoggingErrorHandler::with_custom_text(
+            "An error occurred while processing an update",
+        ))
+        .build();
+
+    let mut dispatcher_failed_attempts: u32 = 0;
+    loop {
+        let listener = teloxide::update_listeners::polling_default(bot.clone()).await;
+        let listener_error_handler =
+            LoggingErrorHandler::with_custom_text("An error from the update listener");
+
+        match dispatcher
+            .try_dispatch_with_listener(listener, listener_error_handler)
+            .await
+        {
+            Ok(()) => break,
+            Err(teloxide::RequestError::Network(error)) => {
+                dispatcher_failed_attempts = dispatcher_failed_attempts.saturating_add(1);
+                let retry_delay = dispatcher_retry_delay(dispatcher_failed_attempts);
+                warn!(
+                    "Dispatcher could not connect to Telegram: {error}; retry in {} seconds",
+                    retry_delay.as_secs()
+                );
+                tokio::select! {
+                    signal = tokio::signal::ctrl_c() => {
+                        signal.context("failed to listen for Ctrl-C")?;
+                        info!("Ctrl-C received while waiting to retry the dispatcher");
+                        break;
+                    }
+                    _ = sleep(retry_delay) => {
+                        debug!("Retry after {} second(s)", retry_delay.as_secs_f32());
+                    }
+                }
+            }
+            Err(error) => return Err(error).context("dispatcher failed to initialize"),
+        }
+    }
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -630,26 +700,7 @@ async fn main() -> Result<()> {
 
     info!("Bot initialized");
 
-    let handler = dptree::entry()
-        .branch(
-            Update::filter_message()
-                .branch(teloxide::filter_command::<Command, _>().endpoint(command_handler))
-                .branch(dptree::endpoint(text_handler)),
-        )
-        .branch(Update::filter_callback_query().endpoint(callback_handler));
-
-    Dispatcher::builder(bot, handler)
-        .dependencies(dptree::deps![store.clone(), sessions])
-        .enable_ctrlc_handler()
-        .default_handler(|update| async move {
-            debug!("Unhandled update: {update:?}");
-        })
-        .error_handler(LoggingErrorHandler::with_custom_text(
-            "An error occurred while processing an update",
-        ))
-        .build()
-        .dispatch()
-        .await;
+    dispatch(bot, store.clone(), sessions).await?;
 
     let _ = shutdown_commands_tx.send(());
     if let Err(err) = command_registration.await {
@@ -663,6 +714,7 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::dispatcher_retry_delay;
     use crate::rstrip_slash;
 
     use crate::advanced::parse_history_categories;
@@ -673,6 +725,16 @@ mod tests {
         revive_keyboard,
     };
     use crate::quick_add::quick_add_keyboard;
+    use std::time::Duration;
+
+    #[test]
+    fn dispatcher_retry_delay_grows_exponentially_with_a_cap() {
+        assert_eq!(dispatcher_retry_delay(1), Duration::from_secs(1));
+        assert_eq!(dispatcher_retry_delay(2), Duration::from_secs(2));
+        assert_eq!(dispatcher_retry_delay(3), Duration::from_secs(4));
+        assert_eq!(dispatcher_retry_delay(100), Duration::from_secs(60));
+    }
+
     #[test]
     fn plain_list_export_has_no_header_and_can_exclude_checked_items() {
         let items = vec![
